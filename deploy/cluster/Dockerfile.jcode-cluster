@@ -1,0 +1,39 @@
+# Multi-stage build for cluster-optimized jcode (pinned Rust 1.95.0 + lld + bwrap + tini)
+# Build from repository root:
+#   docker build -f deploy/cluster/Dockerfile.jcode-cluster -t jcode-cluster:custom .
+
+FROM rust:1.95.0-bookworm AS builder
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git pkg-config libssl-dev lld cmake clang nasm \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . /build/jcode
+WORKDIR /build/jcode
+
+# Apply verified cluster patches if not already applied
+RUN if git apply --check deploy/cluster/patches/issue-2567-windows-network-retry.patch 2>/dev/null; then \
+      git apply deploy/cluster/patches/issue-2567-windows-network-retry.patch; \
+    fi
+
+# Build with lld linker and low-memory safe defaults (no ThinLTO OOM)
+ENV CARGO_BUILD_RUSTC_WRAPPER="" \
+    RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+RUN cargo build --profile release --locked
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git bubblewrap tini python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/jcode/target/release/jcode /usr/local/bin/jcode
+COPY deploy/cluster/start-daemon.sh /usr/local/bin/start-daemon.sh
+RUN chmod +x /usr/local/bin/start-daemon.sh
+
+ENV JCODE_NO_TELEMETRY=1 \
+    DO_NOT_TRACK=1 \
+    JCODE_SOCKET=/run/jcode/cluster-daemon.sock
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/usr/local/bin/start-daemon.sh"]
